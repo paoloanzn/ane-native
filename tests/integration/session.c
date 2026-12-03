@@ -120,7 +120,12 @@ static int check_session_lifecycle(void) {
     MUST(s && times.compile_ns && times.load_ns);
     if (check_names(s) || check_evaluations(s))
         goto failed;
-    MUST(ane_open(&p, &other, NULL, &e) == ANE_STAGE && !other);
+    // Issue #11: this model has no weight files, so a second open of the same
+    // structure stages against the same immutable directory and succeeds; both
+    // sessions stay open. Weighted models still reject a second open (see
+    // check_weighted_collision).
+    MUST(ane_open(&p, &other, NULL, &e) == ANE_OK && other);
+    MUST(close_session(&other, &e) == ANE_OK);
     MUST(close_session(&s, &e) == ANE_OK);
     MUST(ane_open(&p, &s, NULL, &e) == ANE_OK);
     MUST(close_session(&s, &e) == ANE_OK);
@@ -137,4 +142,117 @@ failed:
     return 1;
 }
 
-int main(void) { return check_device() || check_invalid_open() || check_session_lifecycle(); }
+// Issue #11: two models with identical structure but different weights must not
+// collide on the staging path. Each blob is a minimal MILBlob v2 file holding 16
+// fp16 values after a 64-byte storage header and a 64-byte blob record.
+static void build_blob(unsigned char *blob, size_t bytes, float value) {
+    memset(blob, 0, bytes);
+    uint32_t magic = 0xdeadbeef, type = 1, count = 1, version = 2;
+    uint64_t extent = bytes - 128, data = 128;
+    memcpy(blob, &count, 4);
+    memcpy(blob + 4, &version, 4);
+    memcpy(blob + 64, &magic, 4);
+    memcpy(blob + 68, &type, 4);
+    memcpy(blob + 72, &extent, 8);
+    memcpy(blob + 80, &data, 8);
+    for (size_t i = 0; i < 16; i++) {
+        _Float16 v = (_Float16)value;
+        memcpy(blob + 128 + 2 * i, &v, 2);
+    }
+}
+static int check_weighted_collision(void) {
+    static const char mil[] =
+        "program(1.3) { func main<ios18>(tensor<fp16,[1,1,4,4]> x) {\n"
+        " tensor<fp16,[1,1,4,4]> b = const()[name=string(\"b\"),val=tensor<fp16,[1,1,4,4]>"
+        "(BLOBFILE(path=string(\"@model_path/weights/bias.bin\"),offset=uint64(64)))];\n"
+        " tensor<fp16,[1,1,4,4]> y = add(x=x,y=b)[name=string(\"y\")];\n} -> (y); }";
+    enum { BLOB = 160 };
+    unsigned char first[BLOB], second[BLOB];
+    build_blob(first, BLOB, 1.0f);
+    build_blob(second, BLOB, -2.5f);
+    ane_weight w1 = {"bias.bin", first, BLOB}, w2 = {"bias.bin", second, BLOB};
+    ane_program p1 = {.mil = mil, .bytes = sizeof mil - 1, .weights = &w1, .weight_count = 1};
+    ane_program p2 = {.mil = mil, .bytes = sizeof mil - 1, .weights = &w2, .weight_count = 1};
+    ane_session *s = NULL, *t = NULL;
+    ane_error e = {0};
+    // Identical MIL and identical weights: the staging key matches and a second
+    // concurrent open still reports the existing artifact.
+    MUST(ane_open(&p1, &s, NULL, &e) == ANE_OK);
+    MUST(ane_open(&p1, &t, NULL, &e) == ANE_STAGE && !t);
+    MUST(close_session(&s, &e) == ANE_OK);
+    // Identical MIL, different weights: both sessions must stay open at once and
+    // evaluate with their own weights.
+    MUST(ane_open(&p1, &s, NULL, &e) == ANE_OK);
+    MUST(ane_open(&p2, &t, NULL, &e) == ANE_OK);
+    float x[16] = {0}, y[16] = {0};
+    for (int i = 0; i < 16; i++)
+        x[i] = (float)(i % 7) - 3.f;
+    MUST(ane_write(s, 0, x, 16, &e) == ANE_OK);
+    MUST(ane_evaluate(s, &e) == ANE_OK);
+    MUST(ane_read(s, 0, y, 16, &e) == ANE_OK);
+    for (int i = 0; i < 16; i++)
+        MUST(y[i] == x[i] + 1.0f);
+    MUST(ane_write(t, 0, x, 16, &e) == ANE_OK);
+    MUST(ane_evaluate(t, &e) == ANE_OK);
+    MUST(ane_read(t, 0, y, 16, &e) == ANE_OK);
+    for (int i = 0; i < 16; i++)
+        MUST(y[i] == x[i] - 2.5f);
+    puts("staged collision: weighted siblings coexist and evaluate with own weights");
+    MUST(close_session(&s, &e) == ANE_OK);
+    MUST(close_session(&t, &e) == ANE_OK);
+    return 0;
+failed:
+    ane_close(s, NULL);
+    ane_close(t, NULL);
+    return 1;
+}
+
+// Issue #11: the matmul convenience path has no weight files, so two instances of
+// the same-shaped model cannot coexist today. A resident A/B service needs both
+// open at once, each fed its own runtime inputs.
+static int check_unweighted_coexistence(void) {
+    ane_matmul d = {16, 16, 16, 0, 0};
+    ane_session *s = NULL, *t = NULL;
+    ane_error e = {0};
+    MUST(ane_open_matmul(&d, &s, NULL, &e) == ANE_OK);
+    MUST(ane_open_matmul(&d, &t, NULL, &e) == ANE_OK);
+    float a[256], b[256], y[256];
+    for (int i = 0; i < 256; i++) {
+        a[i] = (float)(i % 15) - 7.f;
+        b[i] = (float)(i % 9) - 4.f;
+    }
+    MUST(ane_write(s, 0, a, 256, &e) == ANE_OK);
+    MUST(ane_write(s, 1, b, 256, &e) == ANE_OK);
+    MUST(ane_evaluate(s, &e) == ANE_OK);
+    MUST(ane_read(s, 0, y, 256, &e) == ANE_OK);
+    for (size_t i = 0; i < 256; ++i) {
+        float ref = 0;
+        for (size_t k = 0; k < 16; k++)
+            ref += a[(i / 16) * 16 + k] * b[k * 16 + (i % 16)];
+        MUST(y[i] == ref);
+    }
+    // Second session feeds its own rhs while sharing lhs storage.
+    for (int i = 0; i < 256; i++)
+        b[i] = (float)(i % 11) - 5.f;
+    MUST(ane_write(t, 0, a, 256, &e) == ANE_OK);
+    MUST(ane_write(t, 1, b, 256, &e) == ANE_OK);
+    MUST(ane_evaluate(t, &e) == ANE_OK);
+    MUST(ane_read(t, 0, y, 256, &e) == ANE_OK);
+    for (size_t i = 0; i < 256; ++i) {
+        float ref = 0;
+        for (size_t k = 0; k < 16; k++)
+            ref += a[(i / 16) * 16 + k] * b[k * 16 + (i % 16)];
+        MUST(y[i] == ref);
+    }
+    puts("unweighted coexistence: two same-shaped matmul sessions evaluate independently");
+    MUST(close_session(&s, &e) == ANE_OK);
+    MUST(close_session(&t, &e) == ANE_OK);
+    return 0;
+failed:
+    ane_close(s, NULL);
+    ane_close(t, NULL);
+    return 1;
+}
+
+int main(void) { return check_device() || check_invalid_open() || check_session_lifecycle() ||
+                        check_weighted_collision() || check_unweighted_coexistence(); }

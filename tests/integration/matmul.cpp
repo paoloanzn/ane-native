@@ -133,19 +133,15 @@ int main(int argc, char **argv) try {
     check_transpose_and_operand_reuse(17, 8);
     check_transpose_and_operand_reuse(17, 17); // Single block.
     check_transpose_and_operand_reuse(32, 1);  // Maximum number of blocks.
-    // A row request must actually change the graph. The SDK rejects a second open of
-    // an identical graph; distinct partitions of the same operator can coexist.
+    // Since the staging fix for same-structure siblings, the SDK no longer rejects a
+    // second open of an identical unweighted graph, so the plain operator and every
+    // row partition of it can coexist at once.
     const ane_matmul identity_check{17, 48, 32, 0, 0};
     {
         ane::session plain(identity_check);
         auto by_four = ane::session::matmul_by_rows(identity_check, 4);
         auto by_eight = ane::session::matmul_by_rows(identity_check, 8);
-        try {
-            auto same = ane::session::matmul_by_rows(identity_check, identity_check.m);
-            throw std::runtime_error("full-height block should produce the ordinary graph");
-        } catch (const ane::error &e) {
-            insist(e.code == ANE_STAGE, "unexpected failure for identical full-height graph");
-        }
+        auto same = ane::session::matmul_by_rows(identity_check, identity_check.m);
     }
     const ane_matmul op{33, 2, 2, 0, 0};
     for (size_t rows : {size_t(0), size_t(1), size_t(34), SIZE_MAX}) {

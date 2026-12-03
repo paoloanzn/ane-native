@@ -128,7 +128,7 @@ In C, check each `ane_status` against `ANE_OK`. Pass an optional `ane_error` and
 |---|---|
 | `ANE_ARGUMENT` | Check names, slots, element counts, and weight format. A failed name lookup sets the supplied index to `SIZE_MAX`. |
 | `ANE_STATE` | `missing input`: write or link every input. `no current result`: evaluate after the most recent write. |
-| `ANE_STAGE` | Only one open of an identical model can be active. Close or reuse that session. An interrupted process can also leave its temporary directory; the library will not overwrite it. |
+| `ANE_STAGE` | Only one open of an identical weighted model can be active; close or reuse that session. An interrupted process can also leave its temporary directory; the library will not overwrite it. Models without weight files share one staging directory, so any number of the same structure can be open at once. |
 | `ANE_UNAVAILABLE`, `ANE_ABI` | Check device availability with `ane_probe` and the [verified configuration](../README.md). A changed framework interface may require an SDK update. |
 | `ANE_COMPILE`, `ANE_LOAD`, `ANE_EVALUATE` | Inspect `error.message` for the failing framework operation and underlying reason. `ANE_LOAD` also covers unload failure. |
 | `ANE_LAYOUT`, `ANE_IO` | Check supported dtypes and layouts, especially both ends of a link. `ANE_IO` reports surface or request failures. |

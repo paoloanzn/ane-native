@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -372,9 +373,52 @@ void stage_program(staged &stage, const ane_program &p, const std::string &key) 
     auto len = confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof(tmp));
     require(len && len <= sizeof(tmp), ANE_STAGE, "no user temporary directory");
     stage.dir = std::filesystem::path(tmp) / key;
-    require(mkdir(stage.dir.c_str(), 0700) == 0, ANE_STAGE,
-            "cannot reserve model directory (identical active model or existing artifact); nothing "
-            "overwritten");
+    if (mkdir(stage.dir.c_str(), 0700) != 0) {
+        // The compiler reads <temporary directory>/<identifier>/model.mil by a fixed
+        // convention, so every instance of the same identifier shares one directory.
+        // Models with weights already differ in the identifier whenever their contents
+        // differ, so a collision there means an identical active model or an artifact
+        // this open must not touch. A model without weight files stages an immutable
+        // MIL text; verify the existing directory holds exactly that and reuse it so
+        // several same-shaped sessions can be open at once.
+        if (errno != EEXIST || p.weight_count)
+            throw failure(ANE_STAGE,
+                          "cannot reserve model directory (identical active model or existing "
+                          "artifact); nothing overwritten");
+        auto mil_path = stage.dir / "model.mil";
+        int fd = open(mil_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        require(fd >= 0, ANE_STAGE,
+                (std::string("cannot inspect existing staged model: ") + strerror(errno)).c_str());
+        struct stat info{};
+        auto existing = [&fd] {
+            close(fd);
+            return failure(ANE_STAGE, "existing staged model does not match this program");
+        };
+        if (fstat(fd, &info) || !S_ISREG(info.st_mode) || size_t(info.st_size) != p.bytes) {
+            close(fd);
+            throw existing();
+        }
+        std::vector<char> staged(size_t(info.st_size));
+        size_t done = 0;
+        while (done < staged.size()) {
+            auto k = read(fd, staged.data() + done, staged.size() - done);
+            if (k < 0 && errno == EINTR)
+                continue;
+            if (k <= 0) {
+                close(fd);
+                throw existing();
+            }
+            done += size_t(k);
+        }
+        close(fd);
+        require(std::memcmp(staged.data(), p.mil, p.bytes) == 0, ANE_STAGE,
+                "existing staged model does not match this program");
+        std::error_code ec;
+        require(!std::filesystem::exists(stage.dir / "weights", ec), ANE_STAGE,
+                "existing staged directory carries weights");
+        stage.owned = false; // Shared: no single session owns the directory's lifetime.
+        return;
+    }
     stage.owned = true;
     file(stage.dir / "model.mil", p.mil, p.bytes);
     if (p.weight_count) {
