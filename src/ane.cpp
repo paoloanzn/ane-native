@@ -234,13 +234,30 @@ void file(const std::filesystem::path &p, const void *bytes, size_t n) {
     }
     require(close(fd) == 0, ANE_STAGE, "staging close failed");
 }
+constexpr const char *stage_lock_name = ".ane-native.lock";
+void clear_stage_children(const std::filesystem::path &dir) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(dir, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename() != stage_lock_name) {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(it->path(), rm_ec);
+        }
+    }
+}
 struct staged {
     std::filesystem::path dir;
-    bool owned = false;
+    int lock_fd = -1;
     ~staged() {
-        if (owned) {
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
+        if (lock_fd >= 0) {
+            try {
+                clear_stage_children(dir);
+                std::error_code ec;
+                std::filesystem::remove(dir / stage_lock_name, ec);
+                std::filesystem::remove(dir, ec);
+            } catch (...) {
+            }
+            close(lock_fd);
         }
     }
 };
@@ -370,6 +387,21 @@ void create_model(ane_session &s, const ane_program &p) {
     s.mdl.set(send(cls(model), mkmodel, d));
     require(s.mdl.v, ANE_COMPILE, "model creation failed");
 }
+bool reclaim_stale(staged &stage, const std::filesystem::path &lock_path) {
+    int old_fd = open(lock_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK);
+    if (old_fd < 0)
+        return false;
+    struct stat fd_st{}, path_st{};
+    if (fstat(old_fd, &fd_st) != 0 || lstat(lock_path.c_str(), &path_st) != 0 ||
+        !S_ISREG(fd_st.st_mode) || fd_st.st_dev != path_st.st_dev ||
+        fd_st.st_ino != path_st.st_ino) {
+        close(old_fd);
+        return false;
+    }
+    stage.lock_fd = old_fd;
+    clear_stage_children(stage.dir);
+    return true;
+}
 void stage_program(staged &stage, const ane_program &p, const std::string &key) {
     require(key.size() >= 32 && key.size() <= 240 &&
                 key.find_first_not_of("0123456789abcdefABCDEF_") == std::string::npos,
@@ -378,10 +410,33 @@ void stage_program(staged &stage, const ane_program &p, const std::string &key) 
     auto len = confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof(tmp));
     require(len && len <= sizeof(tmp), ANE_STAGE, "no user temporary directory");
     stage.dir = std::filesystem::path(tmp) / key;
-    require(mkdir(stage.dir.c_str(), 0700) == 0, ANE_STAGE,
-            "cannot reserve model directory (identical active model or existing artifact); nothing "
-            "overwritten");
-    stage.owned = true;
+    const auto lock_path = stage.dir / stage_lock_name;
+    auto create_fresh = [&]() -> int {
+        if (mkdir(stage.dir.c_str(), 0700) != 0)
+            return errno;
+        stage.lock_fd = open(
+            lock_path.c_str(),
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0600);
+        if (stage.lock_fd < 0) {
+            int err = errno;
+            rmdir(stage.dir.c_str());
+            return err;
+        }
+            return 0;
+    };
+    int err = create_fresh();
+    if (err != 0) {
+        bool reclaimed = false;
+        if (err == EEXIST) {
+            if (rmdir(stage.dir.c_str()) == 0)
+                reclaimed = create_fresh() == 0;
+            else
+                reclaimed = reclaim_stale(stage, lock_path);
+        }
+        require(reclaimed, ANE_STAGE,
+                "cannot reserve model directory (identical active model or existing artifact); "
+                "nothing overwritten");
+    }
     file(stage.dir / "model.mil", p.mil, p.bytes);
     if (p.weight_count) {
         // saveModelFiles writes each weights/<name> from the descriptor but does not mkdir weights/.
