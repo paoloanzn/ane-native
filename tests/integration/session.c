@@ -1,6 +1,10 @@
 #include <ane/ane.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #define MUST(x)                                                                                    \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -137,4 +141,109 @@ failed:
     return 1;
 }
 
-int main(void) { return check_device() || check_invalid_open() || check_session_lifecycle(); }
+static int find_stage_dir(const char *needle, char *out, size_t out_size) {
+    char tmp[4096];
+    size_t len = confstr(_CS_DARWIN_USER_TEMP_DIR, tmp, sizeof tmp);
+    if (!len || len > sizeof tmp)
+        return 0;
+    DIR *d = opendir(tmp);
+    if (!d)
+        return 0;
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.')
+            continue;
+        char dir[4096], mil[4096], buf[512];
+        int n = snprintf(dir, sizeof dir, "%s/%s", tmp, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof dir)
+            continue;
+        n = snprintf(mil, sizeof mil, "%s/model.mil", dir);
+        if (n <= 0 || (size_t)n >= sizeof mil)
+            continue;
+        FILE *f = fopen(mil, "rb");
+        if (!f)
+            continue;
+        size_t got = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[got] = 0;
+        if (strstr(buf, needle)) {
+            if ((size_t)snprintf(out, out_size, "%s", dir) < out_size)
+                found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int remove_stage_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+            continue;
+        char path[4096];
+        int n = snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+        if (n > 0 && (size_t)n < sizeof path)
+            unlink(path);
+    }
+    closedir(d);
+    return rmdir(dir) == 0;
+}
+
+static int leak_in_child(const ane_program *p) {
+    pid_t pid = fork();
+    if (pid < 0)
+        return 0;
+    if (pid == 0) {
+        ane_session *leaked = NULL;
+        ane_error ce = {0};
+        _exit(ane_open(p, &leaked, NULL, &ce) == ANE_OK ? 0 : 1);
+    }
+    int status = 0;
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int check_stale_stage_recovery(void) {
+    static const char mil_stale[] =
+        "program(1.3) { func main<ios18>(tensor<fp16,[1,2,3,5]> x) {\n"
+        " tensor<fp16,[1,2,3,5]> y = relu(x=x)[name=string(\"c_stale\")];\n} -> (y); }";
+    static const char mil_foreign[] =
+        "program(1.3) { func main<ios18>(tensor<fp16,[1,2,3,7]> x) {\n"
+        " tensor<fp16,[1,2,3,7]> y = relu(x=x)[name=string(\"c_foreign\")];\n} -> (y); }";
+    ane_program p_stale = {.mil = mil_stale, .bytes = sizeof mil_stale - 1};
+    ane_program p_foreign = {.mil = mil_foreign, .bytes = sizeof mil_foreign - 1};
+    ane_error e = {0};
+    ane_session *s = NULL, *other = NULL;
+    char dir[4096] = {0}, lock[4096] = {0}, mil_path[4096] = {0};
+    MUST(leak_in_child(&p_stale));
+    MUST(leak_in_child(&p_foreign));
+    MUST(find_stage_dir("c_foreign", dir, sizeof dir));
+    MUST(snprintf(lock, sizeof lock, "%s/.ane-native.lock", dir) < (int)sizeof lock);
+    MUST(snprintf(mil_path, sizeof mil_path, "%s/model.mil", dir) < (int)sizeof mil_path);
+    MUST(unlink(lock) == 0);
+    MUST(ane_open(&p_foreign, &other, NULL, &e) == ANE_STAGE && !other);
+    struct stat st;
+    MUST(stat(mil_path, &st) == 0);
+    MUST(remove_stage_dir(dir));
+    dir[0] = 0;
+    MUST(ane_open(&p_stale, &s, NULL, &e) == ANE_OK && s != NULL);
+    MUST(ane_open(&p_stale, &other, NULL, &e) == ANE_STAGE && !other);
+    MUST(close_session(&s, &e) == ANE_OK);
+    return 0;
+failed:
+    if (dir[0])
+        MUST(remove_stage_dir(dir));
+    ane_close(other, NULL);
+    ane_close(s, NULL);
+    return 1;
+}
+
+int main(void) {
+    /* check_stale_stage_recovery forks without exec; keep before ObjC/ANE init. */
+    return check_stale_stage_recovery() || check_device() || check_invalid_open() ||
+           check_session_lifecycle();
+}
