@@ -52,8 +52,9 @@ typedef struct {
 
 /* All error pointers are optional. Inputs: trusted local MIL, batch=depth=1.
    MIL must be UTF-8 text; pass the byte count excluding any NUL terminator.
-   Weights must be canonical MILBlob v2 files with FP16, FP32 or signed Int8 records. Weight
-   names are ASCII basenames, referenced as @model_path/weights/<name>.
+   Weights must be canonical MILBlob v2 files (BlobDataType 1..17: float, integer, and packed
+   sub-byte types; the framework determines device support). Weight names are ASCII basenames,
+   referenced as @model_path/weights/<name>.
    Serialize calls on a session. Only one open of an identical model may be active. */
 ane_status ane_probe(ane_device *, ane_error *);
 /* Static framework-reported inventory; neither count describes active cores.

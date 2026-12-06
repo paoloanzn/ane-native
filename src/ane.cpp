@@ -166,7 +166,39 @@ size_t mul(size_t a, size_t b) {
     require(a && b && a <= max_surface_bytes / b, ANE_LAYOUT, "zero or oversized tensor");
     return a * b;
 }
-// Canonical little-endian MILBlob v2 subset. Read fields individually: caller buffers
+// Official MILBlob v2 BlobDataType enum (IDs 1..17) element bit-widths.
+size_t milblob_element_bits(uint32_t type) {
+    switch (type) {
+    case 9: // UInt1
+        return 1;
+    case 10: // UInt2
+        return 2;
+    case 12: // UInt3
+        return 3;
+    case 8:  // Int4
+    case 11: // UInt4
+        return 4;
+    case 13: // UInt6
+        return 6;
+    case 3:  // UInt8
+    case 4:  // Int8
+    case 16: // Float8E4M3FN
+    case 17: // Float8E5M2
+        return 8;
+    case 1: // Float16
+    case 5: // BFloat16
+    case 6: // Int16
+    case 7: // UInt16
+        return 16;
+    case 2:  // Float32
+    case 14: // Int32
+    case 15: // UInt32
+        return 32;
+    default:
+        return 0;
+    }
+}
+// Canonical little-endian MILBlob v2. Read fields individually: caller buffers
 // need not be aligned, and no caller-supplied offset becomes a pointer before validation.
 void validate_weight(const ane_weight &w) {
     auto *b = static_cast<const uint8_t *>(w.data);
@@ -188,13 +220,23 @@ void validate_weight(const ane_weight &w) {
         require(m <= w.bytes && w.bytes - m >= 64 && u32(m) == 0xdeadbeef, ANE_ARGUMENT,
                 "invalid MILBlob metadata");
         auto type = u32(m + 4);
-        const size_t element_bytes = type == 1 ? 2 : type == 2 ? 4 : type == 4 ? 1 : 0;
-        require(element_bytes, ANE_ARGUMENT, "only FP16/FP32/Int8 MILBlob records supported");
+        const size_t element_bits = milblob_element_bits(type);
+        require(element_bits, ANE_ARGUMENT, "unsupported MILBlob data type");
         auto bytes = u64(m + 8);
         size_t data_start = m + 64;
-        require(u64(m + 16) == data_start && bytes && bytes <= w.bytes - data_start &&
-                    bytes % element_bytes == 0,
-                ANE_ARGUMENT, "invalid MILBlob payload extent");
+        require(u64(m + 16) == data_start && bytes && bytes <= w.bytes - data_start, ANE_ARGUMENT,
+                "invalid MILBlob payload extent");
+        if (element_bits >= 8) {
+            const size_t element_bytes = element_bits / 8;
+            require(bytes % element_bytes == 0, ANE_ARGUMENT, "invalid MILBlob payload extent");
+        } else {
+            const uint64_t padding_bits = u64(m + 24);
+            require(padding_bits < 8 && (8 % element_bits != 0 || padding_bits % element_bits == 0),
+                    ANE_ARGUMENT, "invalid MILBlob padding bits");
+            require(bytes <= std::numeric_limits<uint64_t>::max() / 8 && bytes * 8 > padding_bits &&
+                        (bytes * 8 - padding_bits) % element_bits == 0,
+                    ANE_ARGUMENT, "invalid MILBlob payload extent");
+        }
         end = data_start + size_t(bytes);
     }
     require(end == w.bytes, ANE_ARGUMENT, "unexpected trailing MILBlob bytes");

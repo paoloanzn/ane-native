@@ -25,6 +25,22 @@ static int check_text(void) {
     return failures + expect("invalid UTF-8", &program, ANE_ARGUMENT);
 }
 
+static void write_u32(unsigned char *p, uint32_t v) { memcpy(p, &v, sizeof v); }
+static void write_u64(unsigned char *p, uint64_t v) { memcpy(p, &v, sizeof v); }
+
+static size_t make_single_record(unsigned char *buf, size_t cap, uint32_t type,
+                                 uint64_t payload_bytes, uint64_t padding_bits) {
+    memset(buf, 0, cap);
+    write_u32(buf + 0, 1);           /* count */
+    write_u32(buf + 4, 2);           /* version 2 */
+    write_u32(buf + 64, 0xdeadbeef); /* sentinel */
+    write_u32(buf + 68, type);       /* BlobDataType */
+    write_u64(buf + 72, payload_bytes);
+    write_u64(buf + 80, 128);        /* data offset */
+    write_u64(buf + 88, padding_bits);
+    return (size_t)(128 + payload_bytes);
+}
+
 static int check_weights(void) {
     /* One v2 record: a 64-byte header, 64-byte descriptor and a short payload. */
     const unsigned char fp32[133] = {[0] = 1,     [4] = 2,  [64] = 0xef, [65] = 0xbe, [66] = 0xad,
@@ -43,17 +59,18 @@ static int check_weights(void) {
         {"incorrect record count", 132, 0, 2, ANE_ARGUMENT},
         {"bad marker", 132, 64, 0xee, ANE_ARGUMENT},
     };
-    unsigned char record[sizeof fp32];
+    unsigned char record[256];
     ane_weight weights[] = {{"weight.bin", record, 132}, {"WEIGHT.bin", record, 132}};
     ane_program program = {"test", 4, weights, 1};
     int failures = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
-        memcpy(record, fp32, sizeof record);
+        memcpy(record, fp32, sizeof fp32);
         record[cases[i].field] = cases[i].value;
         weights[0].bytes = cases[i].bytes;
         failures += expect(cases[i].description, &program, cases[i].expected);
     }
-    memcpy(record, fp32, sizeof record);
+    memcpy(record, fp32, sizeof fp32);
+    weights[0].bytes = 132;
     program.weight_count = 2;
     failures += expect("case-insensitive duplicate", &program, ANE_ARGUMENT);
     program.weight_count = 1;
@@ -66,9 +83,119 @@ static int check_weights(void) {
     failures += expect("single signed byte", &program, ANE_OK);
     record[72] = 2;
     failures += expect("short signed payload", &program, ANE_ARGUMENT);
-    record[72] = 1;
-    record[68] = 3;
-    return failures + expect("unsupported unsigned byte", &program, ANE_ARGUMENT);
+
+    /* MILBlob v2 BlobDataType coverage (byte-aligned, sub-byte packed, and invalid cases). */
+    const struct {
+        const char *description;
+        uint32_t type;
+        uint64_t payload_bytes;
+        uint64_t padding_bits;
+        ane_status expected;
+    } dtype_cases[] = {
+        /* Byte-aligned types (IDs 1..7, 14..17) */
+        {"Float16 (type=1)", 1, 2, 0, ANE_OK},
+        {"Float16 with non-zero reserved m+24", 1, 2, 0xdeadbeef12345678ULL, ANE_OK},
+        {"Float32 (type=2)", 2, 4, 0, ANE_OK},
+        {"UInt8 (type=3)", 3, 1, 0, ANE_OK},
+        {"UInt8 with non-zero reserved m+24", 3, 1, 7, ANE_OK},
+        {"Int8 (type=4)", 4, 1, 0, ANE_OK},
+        {"BFloat16 (type=5)", 5, 2, 0, ANE_OK},
+        {"Int16 (type=6)", 6, 2, 0, ANE_OK},
+        {"UInt16 (type=7)", 7, 2, 0, ANE_OK},
+        {"Int32 (type=14)", 14, 4, 0, ANE_OK},
+        {"UInt32 (type=15)", 15, 4, 0, ANE_OK},
+        {"Float8E4M3FN (type=16)", 16, 1, 0, ANE_OK},
+        {"Float8E5M2 (type=17)", 17, 1, 0, ANE_OK},
+
+        /* Bad byte alignment for multi-byte types */
+        {"Float16 misaligned 1 byte", 1, 1, 0, ANE_ARGUMENT},
+        {"Float16 misaligned 3 bytes", 1, 3, 0, ANE_ARGUMENT},
+        {"BFloat16 misaligned 1 byte", 5, 1, 0, ANE_ARGUMENT},
+        {"Int16 misaligned 3 bytes", 6, 3, 0, ANE_ARGUMENT},
+        {"UInt16 misaligned 1 byte", 7, 1, 0, ANE_ARGUMENT},
+        {"Float32 misaligned 2 bytes", 2, 2, 0, ANE_ARGUMENT},
+        {"Int32 misaligned 2 bytes", 14, 2, 0, ANE_ARGUMENT},
+        {"UInt32 misaligned 3 bytes", 15, 3, 0, ANE_ARGUMENT},
+
+        /* Valid sub-byte packed types (IDs 8..13) */
+        {"Int4 2 elements (pad=0)", 8, 1, 0, ANE_OK},
+        {"Int4 1 element (pad=4)", 8, 1, 4, ANE_OK},
+        {"Int4 3 elements (pad=4)", 8, 2, 4, ANE_OK},
+        {"UInt1 8 elements (pad=0)", 9, 1, 0, ANE_OK},
+        {"UInt1 7 elements (pad=1)", 9, 1, 1, ANE_OK},
+        {"UInt1 1 element (pad=7)", 9, 1, 7, ANE_OK},
+        {"UInt2 4 elements (pad=0)", 10, 1, 0, ANE_OK},
+        {"UInt2 3 elements (pad=2)", 10, 1, 2, ANE_OK},
+        {"UInt2 2 elements (pad=4)", 10, 1, 4, ANE_OK},
+        {"UInt2 1 element (pad=6)", 10, 1, 6, ANE_OK},
+        {"UInt4 2 elements (pad=0)", 11, 1, 0, ANE_OK},
+        {"UInt4 1 element (pad=4)", 11, 1, 4, ANE_OK},
+        {"UInt3 2 elements (1B, pad=2)", 12, 1, 2, ANE_OK},
+        {"UInt3 1 element (1B, pad=5)", 12, 1, 5, ANE_OK},
+        {"UInt3 5 elements (2B, pad=1)", 12, 2, 1, ANE_OK},
+        {"UInt3 4 elements (2B, pad=4)", 12, 2, 4, ANE_OK},
+        {"UInt3 3 elements (2B, pad=7)", 12, 2, 7, ANE_OK},
+        {"UInt3 8 elements (3B, pad=0)", 12, 3, 0, ANE_OK},
+        {"UInt6 1 element (1B, pad=2)", 13, 1, 2, ANE_OK},
+        {"UInt6 2 elements (2B, pad=4)", 13, 2, 4, ANE_OK},
+        {"UInt6 4 elements (3B, pad=0)", 13, 3, 0, ANE_OK},
+        {"UInt6 3 elements (3B, pad=6)", 13, 3, 6, ANE_OK},
+
+        /* Invalid sub-byte padding_bits or payload extent */
+        {"Int4 bad pad=1", 8, 1, 1, ANE_ARGUMENT},
+        {"Int4 bad pad=2", 8, 1, 2, ANE_ARGUMENT},
+        {"Int4 bad pad=8", 8, 1, 8, ANE_ARGUMENT},
+        {"Int4 bad pad=1<<32", 8, 1, 0x100000000ULL, ANE_ARGUMENT},
+        {"Int4 zero bytes", 8, 0, 0, ANE_ARGUMENT},
+        {"UInt1 bad pad=8", 9, 1, 8, ANE_ARGUMENT},
+        {"UInt2 bad pad=1", 10, 1, 1, ANE_ARGUMENT},
+        {"UInt2 bad pad=3", 10, 1, 3, ANE_ARGUMENT},
+        {"UInt2 bad pad=7", 10, 1, 7, ANE_ARGUMENT},
+        {"UInt2 bad pad=8", 10, 1, 8, ANE_ARGUMENT},
+        {"UInt4 bad pad=3", 11, 1, 3, ANE_ARGUMENT},
+        {"UInt4 bad pad=8", 11, 1, 8, ANE_ARGUMENT},
+        {"UInt3 1B pad=0 not divisible", 12, 1, 0, ANE_ARGUMENT},
+        {"UInt3 1B pad=1 not divisible", 12, 1, 1, ANE_ARGUMENT},
+        {"UInt3 1B pad=3 not divisible", 12, 1, 3, ANE_ARGUMENT},
+        {"UInt3 1B pad=8 out of range", 12, 1, 8, ANE_ARGUMENT},
+        {"UInt6 1B pad=0 not divisible", 13, 1, 0, ANE_ARGUMENT},
+        {"UInt6 1B pad=4 not divisible", 13, 1, 4, ANE_ARGUMENT},
+        {"UInt6 2B pad=0 not divisible", 13, 2, 0, ANE_ARGUMENT},
+        {"UInt6 1B pad=8 out of range", 13, 1, 8, ANE_ARGUMENT},
+
+        /* Unknown/out-of-range BlobDataType IDs */
+        {"unknown type=0", 0, 4, 0, ANE_ARGUMENT},
+        {"unknown type=18", 18, 4, 0, ANE_ARGUMENT},
+        {"unknown type=99", 99, 4, 0, ANE_ARGUMENT},
+        {"unknown type=UINT32_MAX", 0xffffffffu, 4, 0, ANE_ARGUMENT},
+    };
+    for (size_t i = 0; i < sizeof dtype_cases / sizeof *dtype_cases; ++i) {
+        weights[0].bytes = make_single_record(record, sizeof record, dtype_cases[i].type,
+                                              dtype_cases[i].payload_bytes,
+                                              dtype_cases[i].padding_bits);
+        failures += expect(dtype_cases[i].description, &program, dtype_cases[i].expected);
+    }
+
+    /* Multi-record blob: sub-byte record (Int4, 1B, pad=4) followed by 64B-aligned BF16 record. */
+    unsigned char multi[258];
+    memset(multi, 0, sizeof multi);
+    write_u32(multi + 0, 2);
+    write_u32(multi + 4, 2);
+    write_u32(multi + 64, 0xdeadbeef);
+    write_u32(multi + 68, 8);  /* Int4 */
+    write_u64(multi + 72, 1);
+    write_u64(multi + 80, 128);
+    write_u64(multi + 88, 4);  /* 1 element */
+    write_u32(multi + 192, 0xdeadbeef);
+    write_u32(multi + 196, 5); /* BFloat16 */
+    write_u64(multi + 200, 2);
+    write_u64(multi + 208, 256);
+    write_u64(multi + 216, 0x99); /* non-zero reserved field allowed for byte-aligned */
+    weights[0].data = multi;
+    weights[0].bytes = sizeof multi;
+    failures += expect("multi-record Int4 + BFloat16", &program, ANE_OK);
+
+    return failures;
 }
 
 static void init_blob_v2(unsigned char *buf, uint32_t dtype, uint64_t payload_bytes) {

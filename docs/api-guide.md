@@ -63,7 +63,7 @@ For a weighted program, pass an array of `ane_weight` entries and set `weight_co
 | Program input | Accepted form |
 |---|---|
 | `mil`, `bytes` | UTF-8 MIL text, up to 16 MiB; exclude the terminating NUL. |
-| `weights`, `weight_count` | Zero to 32 canonical MILBlob v2 files, up to `2^32 - 1` bytes (4 GiB − 1 byte) total. FP16, FP32, and signed INT8 weight records are accepted. Use `NULL, 0` for no weights. |
+| `weights`, `weight_count` | Zero to 32 canonical MILBlob v2 files, up to `2^32 - 1` bytes (4 GiB − 1 byte) total. All MILBlob v2 `BlobDataType` records (IDs 1–17: FP16, FP32, BF16, FP8, signed/unsigned 8/16/32-bit integers, and packed sub-byte Int4/UInt1/UInt2/UInt3/UInt4/UInt6 with valid `padding_bits`) are accepted by preflight; the installed framework determines which types compile. Use `NULL, 0` for no weights. |
 | Weight basename | 1–100 ASCII letters, digits, `.`, `_`, or `-`; no leading dot. Names must be unique ignoring case. |
 
 `ane_preflight` checks this input format without opening the model. A successful preflight does not validate MIL semantics or resolve its weight references. Use trusted programs; the installed framework determines which operators compile. Pass an optional `ane_setup_times` to either open function to measure compile and load time separately, in nanoseconds.
