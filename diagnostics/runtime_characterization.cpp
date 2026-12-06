@@ -625,8 +625,49 @@ void weight_sweep(bool traffic, bool control_only = false) {
         puts("");
     }
 }
+// The ANE energy channel is named "ANE" on the verified configuration and "ANE0" on Apple
+// M2 Max; probe the Energy Model group so the measurement runs on either naming. Returns a
+// retained channel name, or nullptr when this host advertises neither.
+CFStringRef find_energy_channel() {
+    if (!IOReportCopyChannelsInGroup)
+        return nullptr;
+    cf_ref group(IOReportCopyChannelsInGroup(CFSTR("Energy Model"), nullptr, 0, 0, 0));
+    insist(group.value && CFGetTypeID(group.value) == CFDictionaryGetTypeID(),
+           "no Energy Model group");
+    auto channels =
+        static_cast<CFArrayRef>(CFDictionaryGetValue(group.value, CFSTR("IOReportChannels")));
+    insist(channels && CFGetTypeID(channels) == CFArrayGetTypeID(), "no IOReport channels");
+    auto eq = [](CFTypeRef v, CFStringRef s) {
+        return v && CFGetTypeID(v) == CFStringGetTypeID() && CFEqual(v, s);
+    };
+    const char *candidates[] = {"ANE", "ANE0"};
+    for (const char *name : candidates) {
+        cf_ref key(CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingUTF8));
+        insist(key.value, "cannot create candidate channel name");
+        CFIndex matches = 0;
+        for (CFIndex i = 0; i < CFArrayGetCount(channels); ++i) {
+            auto d = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(channels, i));
+            if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID())
+                continue;
+            if (eq(IOReportChannelGetGroup(d), CFSTR("Energy Model")) &&
+                eq(IOReportChannelGetChannelName(d), key.value) &&
+                IOReportChannelGetFormat(d) == 1 &&
+                eq(IOReportChannelGetUnitLabel(d), CFSTR("mJ")))
+                ++matches;
+        }
+        if (matches == 1)
+            return static_cast<CFStringRef>(CFRetain(key.value));
+    }
+    return nullptr;
+}
 void energy_test() {
-    const scalar_channel energy[] = {{CFSTR("Energy Model"), nullptr, CFSTR("ANE"), CFSTR("mJ")}};
+    cf_ref channel(find_energy_channel());
+    if (!channel.value) {
+        printf("skipped: no ANE energy channel (mJ) in Energy Model on this host\n");
+        return;
+    }
+    const scalar_channel energy[] = {
+        {CFSTR("Energy Model"), nullptr, channel.value, CFSTR("mJ")}};
     scalar_subscription counters(energy);
     constexpr int n = 256;
     ane::session s(ane_matmul{n, n, n, 0, 0});
@@ -1029,7 +1070,18 @@ int main(int argc, char **argv) try {
         insist(!sysctlbyname("machdep.cpu.brand_string", chip, &nc, nullptr, 0) &&
                    !sysctlbyname("kern.osversion", build, &nb, nullptr, 0),
                "cannot identify host");
-        if (strcmp(chip, "Apple M4") || strcmp(build, "25G241")) {
+        // Measurement-only experiments compare against references computed on this
+        // host, so they can run on any Apple silicon. Baseline comparisons stay
+        // gated to the verified configuration (Apple M4 / 25G241).
+        const char *measurements[] = {"bench-io", "bench-links", "bench-matmul", "energy"};
+        bool measurement = false;
+        for (const char *name : measurements)
+            if (!strcmp(argv[1], name))
+                measurement = true;
+        if (measurement) {
+            if (strncmp(chip, "Apple ", 6))
+                printf("note: running measurement %s on %s / %s\n", argv[1], chip, build);
+        } else if (strcmp(chip, "Apple M4") || strcmp(build, "25G241")) {
             printf("skipped: baselines are for Apple M4 / 25G241; found %s / %s\n", chip, build);
             return 77;
         }
