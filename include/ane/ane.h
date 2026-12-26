@@ -190,6 +190,32 @@ const ane_tensor *ane_info(const ane_session *, ane_direction, size_t index);
    as ane_find_procedure; ANE_LAYOUT if the compiled name is ambiguous. */
 ane_status ane_find_tensor(const ane_session *session, ane_direction direction, const char *name,
                            size_t *index, ane_error *error);
+/* Optional Apple Silicon Metal interop. Each flight owns a persistent set of
+   IOSurfaces for the selected procedure, separate from ordinary host I/O.
+   Pass an id<MTLDevice> as a borrowed void pointer. Flights retain the loaded
+   model; serialize their submissions and session calls. No Metal header required. */
+typedef struct ane_flight ane_flight;
+typedef struct {
+    ane_tensor layout; /* offset = c*plane_bytes + y*row_bytes + x*sizeof(element) */
+    void *surface;     /* IOSurfaceRef */
+    void *buffer;      /* id<MTLBuffer>, shared storage, byte offset zero */
+    void *event;       /* id<MTLSharedEvent>, one input event and one per output */
+    size_t allocation_bytes, alignment;
+} ane_metal_tensor;
+ane_status ane_flight_create(ane_session *, void *metal_device, ane_flight **out, ane_error *);
+/* Borrowed handles until flight destruction. Use layout, not allocation padding. */
+const ane_metal_tensor *ane_flight_tensor(const ane_flight *, ane_direction, size_t index);
+/* Signal the common input event from Metal after all inputs are produced.
+   Submit with that same strictly increasing, nonzero value, then wait on each
+   consumed output event at that value from Metal. One outstanding request per
+   flight. Do not reuse storage until GPU consumers have finished. */
+ane_status ane_flight_submit(ane_flight *, uint64_t value, ane_error *);
+/* Wait for ANE completion only. Zero timeout polls; UINT64_MAX waits forever.
+   ANE_STATE means still in flight. No GPU wait or readback. */
+ane_status ane_flight_wait(ane_flight *, uint64_t timeout_ns, ane_error *);
+/* Drain the ANE request before releasing storage. All input signals must be
+   scheduled and all GPU consumers completed before destruction. NULL allowed. */
+void ane_flight_destroy(ane_flight *);
 /* Arrays contain dense, host-order FP32 values in C,H,W order. All inputs must
    be written before the first eval. A write invalidates reads until next eval. */
 ane_status ane_write(ane_session *, size_t index, const float *, size_t elements, ane_error *);

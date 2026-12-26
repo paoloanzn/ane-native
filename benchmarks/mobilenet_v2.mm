@@ -1,4 +1,5 @@
 #import <CoreML/CoreML.h>
+#import <Metal/Metal.h>
 #include <ane/ane.hpp>
 #include <sys/sysctl.h>
 
@@ -175,11 +176,98 @@ int benchmark(NSURL *url, const char *seed, int warmup, int measured) {
     }
     return ok ? 0 : 1;
 }
+int metal_benchmark() {
+    auto dev = MTLCreateSystemDefaultDevice();
+    auto queue = [dev newCommandQueue];
+    auto consumers = [dev newCommandQueue];
+    ane::graph g;
+    auto x = g.input("x", {16, 32, 127});
+    g.output("y", g.relu(x));
+    auto model = g.open();
+    require(model.info(ANE_INPUT, 0).dtype == ANE_FP16 && model.info(ANE_OUTPUT, 0).dtype == ANE_FP16,
+            "unexpected transport type");
+    struct Slot {
+        ane::flight flight;
+        id<MTLCommandBuffer> consumer;
+        id<MTLBuffer> result;
+        uint8_t expected{};
+    };
+    std::vector<Slot> slots;
+    for (int i = 0; i < 3; ++i) {
+        ane::flight flight(model, (__bridge void *)dev);
+        auto bytes = flight.tensor(ANE_OUTPUT, 0).layout.batch_bytes;
+        auto result = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        require(result != nil, "missing output buffer");
+        slots.push_back({std::move(flight), nil, result});
+    }
+    auto retire = [](Slot &s) {
+        if (!s.consumer)
+            return;
+        [s.consumer waitUntilCompleted];
+        require(s.consumer.status == MTLCommandBufferStatusCompleted && s.flight.wait(2000000000),
+                "Metal or ANE completion failed");
+        auto &t = s.flight.tensor(ANE_OUTPUT, 0).layout;
+        auto bytes = static_cast<const uint8_t *>(s.result.contents);
+        for (size_t c = 0; c < t.channels; ++c)
+            for (size_t y = 0; y < t.height; ++y) {
+                auto row = bytes + c * t.plane_bytes + y * t.row_bytes;
+                require(row[0] == s.expected && row[t.width * 2 - 1] == s.expected,
+                        "incorrect GPU result or pitch");
+            }
+        s.consumer = nil;
+    };
+    uint64_t value = 0;
+    for (int mode : {-1, 0, 1, 2}) {
+        int iterations = mode < 0 ? 9 : 180;
+        auto start = std::chrono::steady_clock::now();
+        double submit_us = 0;
+        for (int i = 0; i < iterations; ++i) @autoreleasepool {
+            auto &s = slots[i % (mode == 2 ? 3 : 1)];
+            retire(s);
+            auto &in = s.flight.tensor(ANE_INPUT, 0), &out = s.flight.tensor(ANE_OUTPUT, 0);
+            auto a = (__bridge id<MTLBuffer>)in.buffer, b = (__bridge id<MTLBuffer>)out.buffer;
+            auto ready = (__bridge id<MTLSharedEvent>)in.event, done = (__bridge id<MTLSharedEvent>)out.event;
+            auto cb = [queue commandBuffer];
+            auto enc = [cb blitCommandEncoder];
+            ++value;
+            uint8_t input = 32 + value % 23;
+            s.expected = value % 2 ? input : 0;
+            [enc fillBuffer:a range:NSMakeRange(0, a.length) value:value % 2 ? input : input | 128];
+            [enc endEncoding];
+            [cb encodeSignalEvent:ready value:value];
+            [cb commit];
+            if (mode == 0)
+                [cb waitUntilCompleted];
+            auto before = std::chrono::steady_clock::now();
+            s.flight.submit(value);
+            submit_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-before).count();
+            if (mode == 0)
+                require(s.flight.wait(2000000000), "ANE timeout");
+            // A wait on the producer queue would serialize the next flight.
+            s.consumer = [consumers commandBuffer];
+            [s.consumer encodeWaitForEvent:done value:value];
+            enc = [s.consumer blitCommandEncoder];
+            [enc copyFromBuffer:b sourceOffset:0 toBuffer:s.result destinationOffset:0 size:s.result.length];
+            [enc endEncoding];
+            [s.consumer commit];
+        }
+        for (auto &s : slots)
+            retire(s);
+        auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count();
+        if (mode >= 0)
+            printf("%s: %.1f us/request, %.1f us submit (%d requests)\n",
+                   mode == 0 ? "host waits" : mode == 1 ? "shared events" : "three flights",
+                   us / iterations, submit_us / iterations, iterations);
+    }
+    return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         try {
+            if (argc == 2 && std::string(argv[1]) == "--metal")
+                return metal_benchmark();
             require(argc == 5, "use benchmarks/run.sh to prepare the input stream");
             return benchmark([NSURL fileURLWithPath:@(argv[1])], argv[2], std::stoi(argv[3]),
                              std::stoi(argv[4]));

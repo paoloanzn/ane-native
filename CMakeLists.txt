@@ -54,7 +54,11 @@ if(ANE_BUILD_BENCHMARKS)
   set_target_properties(ane_benchmark PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED YES
                         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_options(ane_benchmark PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic)
-  target_link_libraries(ane_benchmark PRIVATE ane_native "-framework Foundation" "-framework CoreML")
+  target_link_libraries(ane_benchmark PRIVATE ane_native "-framework Foundation" "-framework CoreML" "-framework Metal")
+  if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+    add_test(NAME integration.metal COMMAND ane_benchmark --metal)
+    set_tests_properties(integration.metal PROPERTIES LABELS integration TIMEOUT 30 RESOURCE_LOCK ane_model_stage)
+  endif()
 endif()
 
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND ANE_BUILD_DIAGNOSTICS)

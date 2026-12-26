@@ -4,6 +4,7 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -311,7 +312,7 @@ struct ane_session {
     staged stage;
     retained mdl, opts;
     std::vector<std::unique_ptr<procedure>> procedures;
-    size_t active = 0;
+    size_t active = 0, owners = 1;
     procedure &current() const { return *procedures[active]; }
     bool loaded = false;
     ~ane_session() {
@@ -325,6 +326,21 @@ struct ane_session {
     }
 };
 namespace {
+id allocate_surface(slot &a, size_t bytes) {
+    auto &t = a.t;
+    id props = dict();
+    put(props, (id)kIOSurfaceWidth, num(t.batch_bytes));
+    put(props, (id)kIOSurfaceHeight, num(1));
+    put(props, (id)kIOSurfaceBytesPerElement, num(1));
+    put(props, (id)kIOSurfaceBytesPerRow, num(t.batch_bytes));
+    put(props, (id)kIOSurfaceAllocSize, num(bytes));
+    a.s = IOSurfaceCreate((CFDictionaryRef)props);
+    require(a.s && IOSurfaceGetAllocSize(a.s) >= bytes, ANE_IO,
+            "IOSurface allocation failed");
+    id wrapped = send(cls(surf), "objectWithIOSurface:", a.s);
+    require(wrapped, ANE_IO, "cannot wrap IOSurface");
+    return wrapped;
+}
 void make_slots(slots &dest, id live, id symbols, id indices, id objects, id numbers,
                 size_t &bytes_left) {
     size_t n = count(live);
@@ -376,18 +392,7 @@ void make_slots(slots &dest, id live, id symbols, id indices, id objects, id num
         require(t.batch_bytes <= bytes_left, ANE_LAYOUT,
                 "total surface size exceeds library limit");
         bytes_left -= t.batch_bytes;
-        id props = dict();
-        put(props, (id)kIOSurfaceWidth, num(t.batch_bytes));
-        put(props, (id)kIOSurfaceHeight, num(1));
-        put(props, (id)kIOSurfaceBytesPerElement, num(1));
-        put(props, (id)kIOSurfaceBytesPerRow, num(t.batch_bytes));
-        put(props, (id)kIOSurfaceAllocSize, num(t.batch_bytes));
-        a->s = IOSurfaceCreate((CFDictionaryRef)props);
-        require(a->s && IOSurfaceGetAllocSize(a->s) >= t.batch_bytes, ANE_IO,
-                "IOSurface allocation failed");
-        id wrapped = send(cls(surf), "objectWithIOSurface:", a->s);
-        require(wrapped, ANE_IO, "cannot wrap IOSurface");
-        add(objects, wrapped);
+        add(objects, allocate_surface(*a, t.batch_bytes));
         add(numbers, num(idx));
         dest.push_back(std::move(a));
     }
@@ -1346,7 +1351,7 @@ ane_status ane_read_f16(ane_session *s, size_t i, uint16_t *p, size_t n, ane_err
 }
 ane_status ane_close(ane_session *s, ane_error *e) {
     return guard(e, [&] {
-        if (!s)
+        if (!s || --s->owners)
             return;
         pool p;
         std::unique_ptr<ane_session> own(s);
@@ -1357,4 +1362,162 @@ ane_status ane_close(ane_session *s, ane_error *e) {
             check_call(ok, err, ANE_LOAD, "unload");
         }
     });
+}
+
+namespace {
+constexpr const char *async_request = "requestWithInputs:inputIndices:outputs:outputIndices:"
+                                      "weightsBuffer:perfStats:procedureIndex:sharedEvents:";
+constexpr const char *signal_event = "signalEventWithValue:symbolIndex:eventType:sharedEvent:";
+constexpr const char *wait_event = "waitEventWithValue:sharedEvent:";
+constexpr const char *event_pair = "sharedEventsWithSignalEvents:waitEvents:";
+void interop_abi() {
+    static const bool checked = [] {
+        verify("MTLSharedEventHandle", false, "eventPort", "I16@0:8");
+        verify("IOSurfaceSharedEvent", false, "initWithMachPort:", "@20@0:8I16");
+        verify("_ANESharedWaitEvent", true, wait_event, "@32@0:8Q16@24");
+        verify("_ANESharedSignalEvent", true, signal_event, "@44@0:8Q16I24q28@36");
+        verify("_ANESharedEvents", true, event_pair, "@32@0:8@16@24");
+        verify(req, true, async_request, "@80@0:8@16@24@32@40@48@56@64@72");
+        verify(req, false, "setCompletionHandler:", "v24@0:8@?16");
+        return true;
+    }();
+    (void)checked;
+}
+struct timeline {
+    // Release the IOSurface event before the handle owning its Mach port.
+    retained metal, handle, io;
+    void create(id dev) {
+        metal.v = send(dev, "newSharedEvent");
+        handle.v = send(metal.v, "newSharedEventHandle");
+        auto port = send<unsigned>(handle.v, "eventPort");
+        require(port, ANE_IO, "Metal did not export a shared event");
+        io.v = send(send(cls("IOSurfaceSharedEvent"), "alloc"), "initWithMachPort:", port);
+        require(io.v, ANE_IO, "cannot import shared event");
+    }
+};
+struct binding {
+    slot storage;
+    retained buffer;
+    timeline done;
+    ane_metal_tensor view{};
+};
+using bindings = std::vector<std::unique_ptr<binding>>;
+void metal_slots(id dev, const slots &source, bindings &dest, retained &objects, timeline *ready) {
+    objects.set(arr());
+    const size_t page = getpagesize();
+    for (auto &src : source) {
+        auto b = std::make_unique<binding>();
+        auto &t = b->storage.t = src->t;
+        size_t bytes = (t.batch_bytes + page - 1) & ~(page - 1);
+        add(objects.v, allocate_surface(b->storage, bytes));
+        auto surface = b->storage.s;
+        auto base = IOSurfaceGetBaseAddress(surface);
+        require(base && uintptr_t(base) % page == 0, ANE_IO, "unaligned IOSurface");
+        // A retained Metal buffer may outlive the flight. Its VM range must too.
+        CFRetain(surface);
+        auto release = ^(void *, size_t) { CFRelease(surface); };
+        b->buffer.v = send(dev, "newBufferWithBytesNoCopy:length:options:deallocator:", base, bytes,
+                           size_t(0), release);
+        if (!b->buffer.v) {
+            CFRelease(surface);
+            throw failure(ANE_IO, "cannot map IOSurface as a shared Metal buffer");
+        }
+        if (!ready)
+            b->done.create(dev);
+        b->view = {t, surface, b->buffer.v, (ready ? ready : &b->done)->metal.v, bytes, page};
+        dest.push_back(std::move(b));
+    }
+}
+} // namespace
+struct ane_flight {
+    ane_session *session{};
+    procedure *proc{};
+    bindings ins, outs;
+    timeline ready;
+    retained inputs, outputs, options, request;
+    dispatch_group_t pending = dispatch_group_create();
+    uint64_t last = 0;
+    ~ane_flight() { dispatch_release(pending); }
+};
+ane_status ane_flight_create(ane_session *s, void *metal, ane_flight **out, ane_error *e) {
+    if (out)
+        *out = nullptr;
+    return guard(e, [&] {
+        require(s && metal && out, ANE_ARGUMENT, "missing flight parameter");
+        pool p;
+        interop_abi();
+        auto f = std::make_unique<ane_flight>();
+        f->session = s;
+        f->proc = &s->current();
+        auto dev = static_cast<id>(metal);
+        f->ready.create(dev);
+        metal_slots(dev, f->proc->ins, f->ins, f->inputs, &f->ready);
+        metal_slots(dev, f->proc->outs, f->outs, f->outputs, nullptr);
+        f->options.set(dict());
+        put(f->options.v, str("kANEFDisableIOFencesUseSharedEventsKey"), (id)kCFBooleanTrue);
+        ++s->owners;
+        *out = f.release();
+    });
+}
+const ane_metal_tensor *ane_flight_tensor(const ane_flight *f, ane_direction d, size_t i) {
+    if (!f || (d != ANE_INPUT && d != ANE_OUTPUT))
+        return nullptr;
+    auto &list = d == ANE_INPUT ? f->ins : f->outs;
+    return i < list.size() ? &list[i]->view : nullptr;
+}
+ane_status ane_flight_submit(ane_flight *f, uint64_t value, ane_error *e) {
+    return guard(e, [&] {
+        require(f && value > f->last, ANE_ARGUMENT, "expected an increasing event value");
+        require(!dispatch_group_wait(f->pending, DISPATCH_TIME_NOW), ANE_STATE, "flight busy");
+        pool p;
+        auto &q = *f->proc;
+        id waits = arr(), signals = arr();
+        auto w = send(cls("_ANESharedWaitEvent"), wait_event, value, f->ready.io.v);
+        require(w, ANE_IO, "cannot create ANE wait");
+        add(waits, w);
+        for (size_t i = 0; i < f->outs.size(); ++i) {
+            auto index = unsigned(number(at(q.output_indices.v, i)));
+            // Type 2 exposed stale output to a separate consumer queue on M6.
+            auto sig = send(cls("_ANESharedSignalEvent"), signal_event, value, index, 0LL,
+                            f->outs[i]->done.io.v);
+            require(sig, ANE_IO, "cannot create ANE signal");
+            add(signals, sig);
+        }
+        auto events = send(cls("_ANESharedEvents"), event_pair, signals, waits);
+        require(events, ANE_IO, "cannot create ANE dependencies");
+        auto request = send(cls(req), async_request, f->inputs.v, q.input_indices.v,
+                            f->outputs.v, q.output_indices.v, id{}, id{}, num(q.info.id), events);
+        require(request, ANE_IO, "cannot create asynchronous request");
+        auto pending = f->pending;
+        send<void>(request, "setCompletionHandler:", ^{ dispatch_group_leave(pending); });
+        dispatch_group_enter(pending);
+        id err = nullptr;
+        bool ok = send<bool>(f->session->mdl.v, eval, qos, f->options.v, request, &err);
+        if (!ok) {
+            dispatch_group_leave(pending);
+            check_call(false, err, ANE_EVALUATE, "submit");
+        }
+        send<void>(f->request.v, "release");
+        f->request.set(request);
+        f->last = value;
+    });
+}
+ane_status ane_flight_wait(ane_flight *f, uint64_t timeout, ane_error *e) {
+    if (!f)
+        return guard(e, [] { throw failure(ANE_ARGUMENT, "missing flight"); });
+    auto deadline = timeout == UINT64_MAX ? DISPATCH_TIME_FOREVER
+                    : timeout ? dispatch_time(DISPATCH_TIME_NOW, std::min<uint64_t>(timeout, INT64_MAX))
+                              : DISPATCH_TIME_NOW;
+    if (e)
+        e->message[0] = 0;
+    return dispatch_group_wait(f->pending, deadline) ? ANE_STATE : ANE_OK;
+}
+void ane_flight_destroy(ane_flight *f) {
+    if (!f)
+        return;
+    pool p;
+    ane_flight_wait(f, UINT64_MAX, nullptr);
+    auto s = f->session;
+    delete f;
+    ane_close(s, nullptr);
 }

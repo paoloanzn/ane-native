@@ -25,6 +25,7 @@ struct binary_point {
 };
 class session {
     friend class graph;
+    friend class flight;
     ane_session *p_{};
     session() = default;
 
@@ -119,6 +120,38 @@ class session {
         detail::call(ane_evaluate_linked, p_, links.begin(), links.size());
     }
     void read(size_t i, float *v, size_t n) { detail::call(ane_read, p_, i, v, n); }
+};
+class flight {
+    ane_flight *p_{};
+
+  public:
+    flight(session &s, void *metal_device) {
+        detail::call(ane_flight_create, s.p_, metal_device, &p_);
+    }
+    flight(const flight &) = delete;
+    flight &operator=(const flight &) = delete;
+    flight(flight &&o) noexcept : p_(std::exchange(o.p_, nullptr)) {}
+    flight &operator=(flight &&o) noexcept {
+        std::swap(p_, o.p_);
+        return *this;
+    }
+    ~flight() { ane_flight_destroy(p_); }
+    const ane_metal_tensor &tensor(ane_direction d, size_t i) const {
+        auto t = ane_flight_tensor(p_, d, i);
+        if (!t)
+            throw std::out_of_range("flight tensor index");
+        return *t;
+    }
+    void submit(uint64_t value) { detail::call(ane_flight_submit, p_, value); }
+    bool wait(uint64_t timeout_ns = UINT64_MAX) {
+        ane_error e{};
+        auto status = ane_flight_wait(p_, timeout_ns, &e);
+        if (status == ANE_STATE)
+            return false;
+        if (status != ANE_OK)
+            throw error(status, e);
+        return true;
+    }
 };
 class graph {
     ane_graph *p_{};

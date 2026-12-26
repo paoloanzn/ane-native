@@ -59,6 +59,28 @@ target_link_libraries(my_app PRIVATE ane::ane_native)
 
 The runtime uses macOS’s private `AppleNeuralEngine.framework`. The verified configuration is M4, macOS 26.7.1 (25G241), and Apple clang 21.0.0.
 
+## Metal interop (experimental)
+
+Create `ane::flight slot(model, (__bridge void *)device)` or use `ane_flight_create`.
+Each slot keeps a separate set of page-aligned IOSurfaces on the same loaded model.
+`slot.tensor(ANE_INPUT, i)` and `slot.tensor(ANE_OUTPUT, i)` borrow a Metal buffer,
+IOSurface, shared event and the compiled planar layout. Index bytes as
+`channel * plane_bytes + y * row_bytes + x * element_bytes`, not as dense pixels.
+Neither an upload nor a readback is needed. The ordinary session's tensors are separate.
+
+1. Encode Metal writes to the input buffers, then signal the common input event at
+   an increasing positive value and commit. Call `slot.submit(value)` without a CPU wait.
+2. Encode a wait on each output's event at the same value before its first Metal read.
+   Schedule independent GPU work before that wait or on another queue.
+3. Keep the slot until the consumers retire. `slot.wait(0)` polls ANE completion only.
+   Use separate slots for overlapping submissions. Never abandon a scheduled input signal:
+   slot destruction drains pending ANE work. Serialize host calls for one model.
+
+The private shared-event ABI is checked at creation, not required for ordinary inference.
+Build with `-DANE_BUILD_BENCHMARKS=ON` and run `build/ane_benchmark --metal` to compare
+host waits, event-only dependencies and three flights with GPU producers and consumers.
+The benchmark includes a validation blit and changing positive/negative half values.
+
 ## License and contributing
 
 ane-native is released under the [BSD 3-Clause License](LICENSE). Contributions are welcome; please open an issue to discuss a change before sending a pull request. See [CONTRIBUTING.md](CONTRIBUTING.md).
